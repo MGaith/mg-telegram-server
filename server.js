@@ -1,15 +1,34 @@
 import express from "express";
-import Parser from "rss-parser";
+import * as cheerio from "cheerio";
 
 const app = express();
-const parser = new Parser();
 
 const PORT = process.env.PORT || 10000;
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const CHAT_ID = process.env.CHAT_ID;
-const RSS_URL = process.env.RSS_URL;
 const CHECK_EVERY_SECONDS = Number(process.env.CHECK_EVERY_SECONDS || 60);
-const MAX_PER_CHECK = Number(process.env.MAX_PER_CHECK || 5);
+const MAX_PER_CHECK = Number(process.env.MAX_PER_CHECK || 10);
+
+const DEFAULT_SEARCH_URLS = [
+  "https://www.upwork.com/nx/search/jobs/?q=Native%20Arabic",
+  "https://www.upwork.com/nx/search/jobs/?q=tunisia",
+  "https://www.upwork.com/nx/search/jobs/?ontology_skill_uid=1031626730136649728",
+  "https://www.upwork.com/nx/search/jobs/?contractor_tier=1&ontology_skill_uid=1031626730136649728",
+  "https://www.upwork.com/nx/search/jobs/?contractor_tier=1&q=video%20game%20test",
+  "https://www.upwork.com/nx/search/jobs/?contractor_tier=1&q=qa%20tester",
+  "https://www.upwork.com/nx/search/jobs/?q=image%20annotation%20roboflow"
+];
+
+function parseSearchUrls() {
+  const raw = process.env.SEARCH_URLS || process.env.UPWORK_SEARCH_URLS || "";
+  if (!raw.trim()) return DEFAULT_SEARCH_URLS;
+  return raw
+    .split(/\n|,/)
+    .map(s => s.trim())
+    .filter(Boolean);
+}
+
+const SEARCH_URLS = parseSearchUrls();
 
 let seen = new Set();
 let firstRun = true;
@@ -51,28 +70,106 @@ async function sendTelegram(text) {
   }
 }
 
-async function checkJobs() {
-  if (!RSS_URL) {
-    console.log("RSS_URL missing");
-    return;
+function absoluteUpworkUrl(href) {
+  if (!href) return "";
+  if (href.startsWith("http")) return href;
+  return "https://www.upwork.com" + href;
+}
+
+function extractJobsFromHtml(html, sourceUrl) {
+  const jobs = [];
+  const byLink = new Map();
+  const $ = cheerio.load(html);
+
+  $("a[href*='/jobs/']").each((_, a) => {
+    const href = $(a).attr("href") || "";
+    const url = absoluteUpworkUrl(href.split("?")[0]);
+    if (!url.includes("/jobs/")) return;
+
+    const title = clean($(a).text());
+    if (!title || title.length < 5) return;
+
+    const card = $(a).closest("article, section, div");
+    const cardText = clean(card.text()) || title;
+
+    const id = url.match(/~[0-9a-fA-F]+|_~[0-9a-fA-F]+|\/jobs\/([^/?#]+)/)?.[0] || url;
+    if (!byLink.has(url)) {
+      byLink.set(url, {
+        id,
+        title,
+        url,
+        summary: cardText,
+        sourceUrl
+      });
+    }
+  });
+
+  // Fallback: detect raw job URLs inside scripts/JSON.
+  const urlRegex = /https?:\/\/www\.upwork\.com\/jobs\/~[A-Za-z0-9_%-]+|\/jobs\/~[A-Za-z0-9_%-]+/g;
+  for (const match of html.matchAll(urlRegex)) {
+    const url = absoluteUpworkUrl(match[0]).split(/[?#]/)[0];
+    if (!byLink.has(url)) {
+      byLink.set(url, {
+        id: url,
+        title: "New Upwork job",
+        url,
+        summary: "",
+        sourceUrl
+      });
+    }
   }
 
-  const feed = await parser.parseURL(RSS_URL);
-  const items = feed.items || [];
+  for (const job of byLink.values()) jobs.push(job);
+  return jobs;
+}
+
+async function fetchSearch(url) {
+  const res = await fetch(url, {
+    headers: {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "Accept-Language": "en-US,en;q=0.9"
+    }
+  });
+
+  if (!res.ok) throw new Error(`Fetch ${res.status} for ${url}`);
+  const html = await res.text();
+  return extractJobsFromHtml(html, url);
+}
+
+async function checkJobs() {
+  let all = [];
+
+  for (const url of SEARCH_URLS) {
+    try {
+      const jobs = await fetchSearch(url);
+      all.push(...jobs);
+      console.log(`Fetched ${jobs.length} jobs from ${url}`);
+    } catch (e) {
+      console.error(`Search failed: ${url}`, e.message || e);
+    }
+  }
+
+  const unique = [];
+  const ids = new Set();
+  for (const job of all) {
+    if (!job.id || ids.has(job.id)) continue;
+    ids.add(job.id);
+    unique.push(job);
+  }
 
   if (firstRun) {
-    for (const item of items) seen.add(item.guid || item.link || item.title);
+    for (const job of unique) seen.add(job.id);
     firstRun = false;
     console.log(`First run: saved ${seen.size} existing jobs`);
     return;
   }
 
   const fresh = [];
-  for (const item of items) {
-    const id = item.guid || item.link || item.title;
-    if (!id || seen.has(id)) continue;
-    seen.add(id);
-    fresh.push(item);
+  for (const job of unique) {
+    if (seen.has(job.id)) continue;
+    seen.add(job.id);
+    fresh.push(job);
   }
 
   if (!fresh.length) {
@@ -82,29 +179,32 @@ async function checkJobs() {
 
   await sendTelegram(`🔔 MG Toolkit Server: ${fresh.length} new job${fresh.length > 1 ? "s" : ""}`);
 
-  for (const [i, item] of fresh.slice(0, MAX_PER_CHECK).entries()) {
-    const title = clean(item.title || "New job");
-    const summary = limit(item.contentSnippet || item.content || item.summary || item.description || "", 1200);
-    const link = item.link || "";
-    const date = item.isoDate || item.pubDate || "";
-
+  for (const [i, job] of fresh.slice(0, MAX_PER_CHECK).entries()) {
     await sendTelegram([
-      `${i + 1}) ${title}`,
-      date ? `Posted: ${date}` : "",
-      summary ? `Summary:\n${summary}` : "Summary: not available",
-      link
+      `${i + 1}) ${job.title}`,
+      job.summary ? `Details:\n${limit(job.summary, 1300)}` : "Details: not available",
+      job.url
     ].filter(Boolean).join("\n\n"));
   }
 }
 
 app.get("/", (req, res) => {
-  res.send("MG Telegram Server is running ✅");
+  res.send("MG Telegram Server multi-search is running ✅");
 });
 
 app.get("/test", async (req, res) => {
   try {
-    await sendTelegram("✅ MG Telegram Server test works!");
+    await sendTelegram("✅ MG Telegram Server multi-search test works!");
     res.send("sent");
+  } catch (e) {
+    res.status(500).send(String(e.message || e));
+  }
+});
+
+app.get("/check", async (req, res) => {
+  try {
+    await checkJobs();
+    res.send("checked");
   } catch (e) {
     res.status(500).send(String(e.message || e));
   }
@@ -112,6 +212,7 @@ app.get("/test", async (req, res) => {
 
 app.listen(PORT, () => {
   console.log(`Server running on ${PORT}`);
+  console.log(`Search URLs: ${SEARCH_URLS.length}`);
   setInterval(() => checkJobs().catch(err => console.error(err)), CHECK_EVERY_SECONDS * 1000);
   checkJobs().catch(err => console.error(err));
 });
